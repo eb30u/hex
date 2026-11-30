@@ -216,6 +216,13 @@ impl WindowsDictationConfig {
     }
 }
 
+/// Whether dictation now goes to an API model, so the local model must stay
+/// parked: loading it would hold hundreds of megabytes nothing uses.
+fn api_dictation(settings: &crate::app_settings::AppSettings) -> bool {
+    crate::labs::Feature::CloudStt.enabled_under(settings, crate::policy::Policy::current())
+        && settings.cloud_stt.selected.is_some()
+}
+
 /// Runs hotkey dictation until `shutdown`. Settings from `updates` apply in
 /// place while no dictation records, so changing one never stops listening.
 pub fn run(
@@ -313,6 +320,9 @@ pub fn run(
         Some(transcriber) => Arc::new(TranscriptionEngine::start(transcriber)?),
         None => Arc::new(TranscriptionEngine::start_parked(selection.clone())?),
     };
+    // Whether dictation goes to an API model. While it does, the local model
+    // must stay parked: nothing downloads or keeps 800 MB of unused weights.
+    let mut api = crate::transcription::cloud::selected();
     // The local API transcribes host audio on this engine's model.
     engine.share();
     // The `capture` experiment: its host, the audio it copies from this
@@ -457,13 +467,27 @@ pub fn run(
                 };
                 emit_current_state(&mut events, phase.is_recording(), pending, &device_label)?;
             }
-            model.want(&next.transcription);
+            // Switching to an API model parks the local model now: the next
+            // dictation goes to the provider, so its weights must not stay
+            // resident until the app restarts.
+            let next_api = api_dictation(&next);
+            if next_api != api {
+                api = next_api;
+                if api {
+                    model.cancel();
+                    engine.unload();
+                }
+            }
+            if !api {
+                model.want(&next.transcription);
+            }
         }
         // A GPU without room for two copies: the engine swaps in place.
-        if phase.is_idle() && !service.is_active() && pending == 0 {
+        if !api && phase.is_idle() && !service.is_active() && pending == 0 {
             model.start_reload(|selection| engine.reload(selection));
         }
-        if phase.is_idle()
+        if !api
+            && phase.is_idle()
             && !service.is_active()
             && pending == 0
             && let Some(next) = model.take_ready()
@@ -1356,5 +1380,28 @@ impl Drop for IndicatorGuard {
         if let Some(indicator) = &self.0 {
             indicator.send(crate::rune_hud::HudEvent::Reset);
         }
+    }
+}
+
+#[cfg(test)]
+mod api_dictation_tests {
+    use super::api_dictation;
+
+    #[test]
+    fn a_chosen_api_model_parks_the_local_model() {
+        let mut settings = crate::app_settings::AppSettings::default();
+        assert!(!api_dictation(&settings), "local dictation by default");
+
+        settings.labs.cloud_stt = true;
+        assert!(!api_dictation(&settings), "the lab alone chooses no model");
+
+        settings.cloud_stt.selected = Some("api-fixture".into());
+        assert!(
+            api_dictation(&settings),
+            "a chosen API model takes dictation"
+        );
+
+        settings.labs.cloud_stt = false;
+        assert!(!api_dictation(&settings), "the lab gate turns it off again");
     }
 }

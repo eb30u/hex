@@ -22,7 +22,9 @@ compatible models receive the singular `language` hint.
 
 Save model preserves the profile without selecting it. **Use** selects it for
 subsequent dictations; **Use** beside Local speech model returns to local
-recognition. Edit preserves saved keys without displaying them; Manage keys
+recognition. While an API model takes dictation, Hex parks the local engine
+and frees the loaded weights, so switching costs no resident model memory
+until local recognition is chosen again and loads on the next dictation. Edit preserves saved keys without displaying them; Manage keys
 removes numbered keys from the draft and the masked input appends multiple
 keys separated by spaces, commas, semicolons, or newlines. Save commits the
 draft; Cancel leaves the saved model alone. Remove asks for confirmation;

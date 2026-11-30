@@ -171,6 +171,11 @@ pub(crate) enum Command {
         selection: crate::transcription::models::TranscriptionSelection,
         reply: SyncSender<std::result::Result<(), String>>,
     },
+    /// Drops the loaded model now, keeping its selection to reload later.
+    /// Dictation went to an API model, so the local weights must not stay
+    /// resident while nothing uses them.
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    Unload,
     Background {
         /// The dictation generation when the work was submitted.
         generation: u64,
@@ -863,6 +868,14 @@ impl TranscriptionEngine {
         }
     }
 
+    /// Unloads the loaded model now, keeping its selection for the next local
+    /// job. Dictation switched to an API model, so nothing will use the local
+    /// weights; without this they stay resident for the rest of the run.
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    pub fn unload(&self) {
+        let _ = self.commands.send(Command::Unload);
+    }
+
     /// Makes this the engine that meeting transcription and the local API share.
     pub fn share(self: &Arc<Self>) {
         *SHARED.lock().unwrap_or_else(|error| error.into_inner()) = Arc::downgrade(self);
@@ -1223,6 +1236,12 @@ impl Worker {
                         work(model);
                     }
                 }
+                Command::Unload => {
+                    // Ordered behind any job already queued, so a dictation
+                    // that started before the switch still finishes.
+                    self.chunk_cache = None;
+                    self.park("api dictation");
+                }
                 Command::Reload { selection, reply } => {
                     self.chunk_cache = None;
                     tracing::info!(model = ?selection.model, "replacing the speech model in place");
@@ -1293,7 +1312,7 @@ impl Worker {
                     if !recording() {
                         self.refresh_stream();
                         if self.idle_since.elapsed() >= after {
-                            self.park();
+                            self.park("idle");
                         }
                     }
                 }
@@ -1303,11 +1322,11 @@ impl Worker {
 
     /// Unloads a loaded GGUF model, freeing its memory, and keeps its
     /// selection to reload. Apple Speech stays: it holds no model of Hex's.
-    fn park(&mut self) {
+    fn park(&mut self, reason: &'static str) {
         let Some(selection) = self.slot.park() else {
             return;
         };
-        tracing::info!(model = ?selection.model, "unloaded the idle speech model");
+        tracing::info!(model = ?selection.model, reason, "unloaded the speech model");
         // The device goes with the model: `hex status` must not keep naming it.
         self.publish_slot();
     }

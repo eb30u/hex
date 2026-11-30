@@ -1254,6 +1254,20 @@ impl ModelSwap {
         }
     }
 
+    /// Drops a load in flight and any model staged for a swap, without moving
+    /// `loaded`: dictation now goes to an API model, so those weights must not
+    /// stay resident. The engine keeps the selection it actually holds and
+    /// reloads it if dictation returns to the local model.
+    pub(crate) fn cancel(&mut self) {
+        let state = std::mem::replace(&mut self.state, SwapState::Idle);
+        match state {
+            SwapState::Loading { cancel, .. } => cancel.store(true, Ordering::Release),
+            // Ready's model and Reloading's receiver drop here.
+            SwapState::Ready { .. } | SwapState::Reloading { .. } => {}
+            SwapState::Idle | SwapState::NeedsReload { .. } => {}
+        }
+    }
+
     /// The model to swap in now, if one is ready.
     pub(crate) fn take_ready(&mut self) -> Option<LocalTranscriber> {
         if !matches!(self.state, SwapState::Ready { .. }) {
@@ -1444,6 +1458,38 @@ mod model_swap_tests {
                 .is_none()
         );
         assert!(matches!(swap.state, SwapState::Idle));
+    }
+
+    #[test]
+    fn cancel_drops_a_load_in_flight_and_keeps_the_loaded_model() {
+        let loaded = lang("en");
+        let wanted = lang("de");
+        let mut swap = ModelSwap::new(&loaded);
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut cancel = None;
+        swap.want_with(&wanted, |_, token| {
+            cancel = Some(token);
+            Ok(rx)
+        });
+        assert!(matches!(swap.state, SwapState::Loading { .. }));
+
+        swap.cancel();
+        assert!(
+            cancel.unwrap().load(Ordering::Acquire),
+            "the load in flight is canceled"
+        );
+        assert!(matches!(swap.state, SwapState::Idle));
+        assert_eq!(swap.loaded, loaded, "loaded still names the running model");
+        drop(tx);
+
+        swap.state = SwapState::NeedsReload {
+            selection: wanted,
+            device: device(),
+        };
+        swap.cancel();
+        assert!(matches!(swap.state, SwapState::Idle));
+        assert_eq!(swap.loaded, loaded);
     }
 }
 
